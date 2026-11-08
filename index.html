@@ -295,6 +295,20 @@
             margin-right: 10px;
             white-space: nowrap;
         }
+        /* NEW: view-profile + draw button pair */
+        .help-btns {
+            display: flex;             /* spacing via margins - NO gap used */
+            align-items: center;
+            flex-shrink: 0;
+        }
+        .help-btns .sys-btn + .sys-btn { margin-left: 8px; }
+        .help-btns a.sys-btn {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            text-decoration: none;
+            color: black;
+        }
         .sub-row img { border: 2px solid black; margin-right: 12px; flex-shrink: 0; }
         .sub-info { flex: 1 1 auto; min-width: 0; margin-right: 10px; }
         .sub-info .for { font-size: 0.85rem; word-break: break-all; }
@@ -439,7 +453,7 @@
                 <div id="help-stats" class="status-line" style="margin-bottom:0;">Loading...</div>
             </div>
             <div class="scroll-area">
-                <div class="section-title">Missing profile pictures - draw one!</div>
+                <div class="section-title">Missing profile pictures - draw or view profile!</div>
                 <div id="missing-list"></div>
                 <button id="missing-more" class="sys-btn center-btn" hidden>Show more</button>
                 <div class="section-title">Pending drawings - vote to publish</div>
@@ -513,7 +527,8 @@
     var pendingSubs = [];
     var THRESHOLD = 3;
     var helpLoaded = false;
-    var galViewDate = '';   // '' = latest/current; otherwise YYYY-MM-DD
+    var helpLastLoaded = 0;          // NEW: for stale-check on tab switch
+    var galViewDate = '';            // '' = latest/current; otherwise YYYY-MM-DD
 
     // ---- anonymous voter id ----
     function getVoterId() {
@@ -536,9 +551,13 @@
             document.getElementById('tabbtn-' + v).className =
                 'room-tab' + (v === name ? ' active' : '');
         }
-        if (name === 'help' && !helpLoaded) {
+        if (name === 'help') {
             helpLoaded = true;
-            loadHelp();
+            // NEW: auto-refresh the lists when you come back to this tab
+            // (e.g. after visiting profiles so the userscript captured them)
+            if (Date.now() - helpLastLoaded > 60 * 1000) {
+                loadHelp();
+            }
         }
     }
 
@@ -716,8 +735,6 @@
         }).catch(function () {});
     }
 
-    // THIS is where the listener lives - with the element guaranteed to exist
-    // above (the <select id="gal-date"> in the Gallery tab's btn-row).
     if (galDateSelect) {
         galDateSelect.addEventListener('change', function () {
             galViewDate = this.value;
@@ -784,6 +801,7 @@
 
     function loadHelp() {
         helpStats.textContent = 'Loading...';
+        helpLastLoaded = Date.now();   // NEW
         var missingP = fetch('/missing-avatars').then(function (r) {
             return r.ok ? r.json() : [];
         }).catch(function () { return []; });
@@ -855,11 +873,27 @@
             row.appendChild(badge);
         }
 
+        // NEW: view-profile button — opens the profile on rekindle.ink so the
+        // userscript can capture their avatar while you're there. DRAW stays
+        // for hand-drawn submissions.
+        var btns = document.createElement('div');
+        btns.className = 'help-btns';
+
+        var view = document.createElement('a');
+        view.className = 'sys-btn';
+        view.href = profileUrl(u);
+        view.target = '_blank';          // remove for same-tab on Kindle
+        view.rel = 'noopener noreferrer';
+        view.textContent = 'VIEW PROFILE';
+        btns.appendChild(view);
+
         var btn = document.createElement('button');
         btn.className = 'sys-btn';
         btn.textContent = 'DRAW';
         btn.onclick = function () { openEditor(u); };
-        row.appendChild(btn);
+        btns.appendChild(btn);
+
+        row.appendChild(btns);
         return row;
     }
 
