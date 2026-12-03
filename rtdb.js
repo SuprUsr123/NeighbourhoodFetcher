@@ -77,6 +77,7 @@ const USERNAME_FIELD = process.env.RTDB_USERNAME_FIELD || 'username';
 
 const CACHE_TTL_MS = 60 * 1000;
 const FETCH_TIMEOUT_MS = 15 * 1000;
+const FULL_DUMP_TIMEOUT_MS = 90 * 1000;   // whole-node user_cards/users_public fetches
 const AUTH_FAILURE_BACKOFF_MS = 30 * 1000;
 
 const IDENTITY = 'https://identitytoolkit.googleapis.com/v1/accounts:';
@@ -334,14 +335,14 @@ async function ensureAuth(force = false) {
 // RTDB reads
 // ---------------------------------------------------------------------------
 
-async function fetchNode(baseUrl, nodePath, token) {
+async function fetchNode(baseUrl, nodePath, token, timeoutMs = FETCH_TIMEOUT_MS) {
     const url = `${baseUrl}/${nodePath}.json?auth=${encodeURIComponent(token)}`;
     let lastErr;
     for (let attempt = 0; attempt < 2; attempt++) {
         try {
             const res = await fetch(url, {
                 headers: SPOOFED_HEADERS,
-                signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+                signal: AbortSignal.timeout(timeoutMs),
             });
             if (res.status === 404) return {}; // node doesn't exist (yet)
             if (!res.ok) {
@@ -359,18 +360,48 @@ async function fetchNode(baseUrl, nodePath, token) {
     throw lastErr;
 }
 
-async function fetchNodeWithAuth(baseUrl, nodePath, which) {
+async function fetchNodeWithAuth(baseUrl, nodePath, which, timeoutMs = FETCH_TIMEOUT_MS) {
     await ensureAuth();
     const pick = () => (which === 'main' ? auth.mainToken : auth.socialToken);
     try {
-        return await fetchNode(baseUrl, nodePath, pick());
+        return await fetchNode(baseUrl, nodePath, pick(), timeoutMs);
     } catch (err) {
         if (err.status === 401 || err.status === 403) {
             await ensureAuth(true); // token expired/revoked mid-flight — retry once
-            return fetchNode(baseUrl, nodePath, pick());
+            return fetchNode(baseUrl, nodePath, pick(), timeoutMs);
         }
         throw err;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Full-dump fetch (user_cards.json / users_public.json) — the importer pulls
+// EVERY profile in one shot, not just usernames. Also warms the username
+// cache so follow-up syncs don't re-fetch the same data.
+// ---------------------------------------------------------------------------
+
+async function fetchFullDumps(force = false) {
+    if (!isAvailable()) throw new Error('RTDB auth not available');
+    await ensureAuth(force);
+    const [cards, pub] = await Promise.allSettled([
+        fetchNodeWithAuth(CFG.mainRtdb, CARDS_PATH, 'main', FULL_DUMP_TIMEOUT_MS),
+        fetchNodeWithAuth(CFG.socialRtdb, PUBLIC_PATH, 'social', FULL_DUMP_TIMEOUT_MS),
+    ]);
+    const out = { cards: null, pub: null, errors: {} };
+    if (cards.status === 'fulfilled') out.cards = cards.value;
+    else out.errors.cards = cards.reason instanceof Error ? cards.reason : new Error(String(cards.reason));
+    if (pub.status === 'fulfilled') out.pub = pub.value;
+    else out.errors.pub = pub.reason instanceof Error ? pub.reason : new Error(String(pub.reason));
+    if (!out.cards && !out.pub) {
+        throw out.errors.cards || out.errors.pub ||
+            new Error('user_cards and users_public both failed to fetch');
+    }
+    if (out.cards || out.pub) {
+        const map = extractUsernames(out.pub);
+        for (const [uid, name] of extractUsernames(out.cards)) map.set(uid, name);
+        cache = { map, fetchedAt: Date.now() };
+    }
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -429,4 +460,5 @@ function looksLikeDefaultName(uid, username) {
 
 module.exports = {
     getUsernames, looksLikeDefaultName, isAvailable, submitTokens, tokenStatus,
+    fetchFullDumps,
 };
