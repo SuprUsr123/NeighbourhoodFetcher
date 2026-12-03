@@ -15,7 +15,11 @@
  *   GET  /avatar-dates         -> capture days + counts, for the dropdown (NEW)
  *   GET  /missing-avatars      -> users without pfps
  *   GET/POST /submissions...   -> community drawings + voting
- *   POST /auth, /admin/sync    -> scraper tokens / forced RTDB sync
+ *   POST /dms                  -> DM contact UIDs harvested by the userscript
+ *   POST /auth, /admin/sync    -> scraper tokens / forced RTDB username sync
+ *   POST /admin/fullsync       -> import user_cards.json + users_public.json
+ *   GET  /admin/fullsync       -> status of the last dump import
+ *   GET  /api/search?q=        -> server-side directory search
  *   GET  /export/*.csv         -> old-format backups (current pfps)
  *   GET  /health               -> 200 OK
  */
@@ -144,6 +148,7 @@ app.post('/auth', rawBody, (req, res) => {
     }
     const updated = rtdb.submitTokens(data);
     console.log(`[auth] tokens from scraper: ${updated.join(', ') || 'nothing recognized'}`);
+    maybeTokenFullSync(updated);
     res.json({ status: 'ok', updated, tokens: rtdb.tokenStatus() });
 });
 
@@ -176,6 +181,104 @@ app.post('/admin/sync', async (req, res) => {
         return res.status(401).json({ error: 'Bad or missing X-Auth-Secret' });
     }
     res.json({ status: 'ok', trigger: 'manual', ...(await runUserSync('manual')) });
+});
+
+// --- Full-dump import (user_cards.json + users_public.json -> users + avatars) ---
+
+let fullSyncInFlight = false;
+let lastFullSyncStats = null;
+const TOKEN_FULLSYNC_GAP_MS = 30 * 60 * 1000;
+let lastTokenFullSync = 0;
+
+function maybeTokenFullSync(updated) {
+    if (!updated.length || !rtdb.isAvailable()) return;
+    if (Date.now() - lastTokenFullSync < TOKEN_FULLSYNC_GAP_MS) return;
+    lastTokenFullSync = Date.now();
+    // fresh tokens live ~1h — import the dumps while they are hot
+    setTimeout(() => runFullSync('fresh-tokens'), 90 * 1000);
+}
+
+async function runFullSync(trigger) {
+    if (fullSyncInFlight) return { skipped: 'already running' };
+    if (!rtdb.isAvailable()) return { skipped: 'RTDB auth not available yet' };
+    fullSyncInFlight = true;
+    try {
+        const stats = await db.fullSync();
+        lastFullSyncStats = Object.assign({ trigger, at: new Date().toISOString() }, stats);
+        console.log(`[fullsync:${trigger}] ${stats.usersSeen} profile(s) seen ` +
+            `(${stats.cardsCount} from user_cards, ${stats.pubCount} from users_public) — ` +
+            `${stats.usersUpserted} user row(s) upserted, ${stats.avatarsStored} avatar(s) stored, ` +
+            `${stats.skippedDefault} skipped (default names)` +
+            (stats.cardsFetchFailed ? ' [user_cards fetch FAILED]' : '') +
+            (stats.pubFetchFailed ? ' [users_public fetch FAILED]' : ''));
+        return stats;
+    } catch (err) {
+        console.error(`[fullsync:${trigger}] failed:`, err.message);
+        return { error: err.message };
+    } finally {
+        fullSyncInFlight = false;
+    }
+}
+
+app.post('/admin/fullsync', (req, res) => {
+    const secret = process.env.AUTH_SECRET;
+    if (secret && req.get('X-Auth-Secret') !== secret) {
+        return res.status(401).json({ error: 'Bad or missing X-Auth-Secret' });
+    }
+    // import runs in the background — two full-node fetches plus thousands of
+    // upserts can outlive a proxy timeout
+    runFullSync('manual');
+    res.json({ status: 'ok', started: true, running: fullSyncInFlight,
+               last: lastFullSyncStats,
+               note: 'import runs in the background, check server logs' });
+});
+
+app.get('/admin/fullsync', (req, res) => {
+    const secret = process.env.AUTH_SECRET;
+    if (secret && req.get('X-Auth-Secret') !== secret) {
+        return res.status(401).json({ error: 'Bad or missing X-Auth-Secret' });
+    }
+    res.json({ status: 'ok', running: fullSyncInFlight, last: lastFullSyncStats });
+});
+
+// --- DM contacts harvested by the userscript (participant UIDs only) ---
+
+app.post('/dms', rawBody, async (req, res) => {
+    const data = getJsonBody(req, res);
+    if (data === null) return;
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        return res.status(400).json({ error: 'Expected a DM contact object' });
+    }
+    const owner = String(data.user_id || '').trim();
+    const participants = Array.isArray(data.participants) ? data.participants
+        : Array.isArray(data.contacts) ? data.contacts : [];
+    if (!owner) return res.status(400).json({ error: 'user_id is required' });
+    try {
+        const r = await db.importDmContacts(owner, participants,
+            String(data.source || 'userscript').substring(0, 40));
+        if (r.contacts > 0) {
+            console.log(`[dms] ${owner.substring(0, 6)}... shared ${r.contacts} contact uid(s) ` +
+                `(${r.upserted} upserted)`);
+        }
+        res.json({ status: 'ok', contacts: r.contacts, upserted: r.upserted });
+    } catch (err) {
+        if (/invalid owner uid/.test(err.message)) {
+            return res.status(400).json({ error: err.message });
+        }
+        console.error('Failed to store DM contacts:', err.message);
+        res.status(500).json({ error: 'Database error' });
+    }
+});
+
+// --- Server-side directory search ---
+
+app.get('/api/search', async (req, res) => {
+    try {
+        res.json(await db.searchUsers(String(req.query.q || ''), req.query.limit));
+    } catch (err) {
+        console.error('Search failed:', err.message);
+        res.status(500).json({ error: 'Database error' });
+    }
 });
 
 // --- Community avatar drawings ---
@@ -313,9 +416,11 @@ db.initDb()
     process.on('SIGTERM', () => server.close(() => process.exit(0)));
 
     if (SYNC_HOURS > 0) {
-        setTimeout(() => runUserSync('startup'), 2 * 60 * 1000);
-        setInterval(() => runUserSync('interval'), SYNC_HOURS * 3600 * 1000);
-        console.log(`   🔄 Auto username sync: every ${SYNC_HOURS}h (POST /admin/sync to force)`);
+        setTimeout(() => { runUserSync('startup'); runFullSync('startup'); }, 2 * 60 * 1000);
+        setInterval(() => { runUserSync('interval'); runFullSync('interval'); },
+            SYNC_HOURS * 3600 * 1000);
+        console.log(`   🔄 Auto sync: usernames + full dumps every ${SYNC_HOURS}h` +
+            ` (POST /admin/sync, POST /admin/fullsync to force)`);
     }
 })
 .catch((err) => {
