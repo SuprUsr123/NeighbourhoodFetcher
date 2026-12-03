@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         ReKindle Auto-Scraper & Auto-Scroll (Minimizable UI)
 // @namespace    http://tampermonkey.net/
-// @version      2.2
-// @description  Minimizable, draggable UI, persistent stats, targeted scrolling, RTDB auth, missing-pfp hunting, avatar versioning, and profile-view capture.
+// @version      2.3
+// @description  Minimizable, draggable UI, persistent stats, targeted scrolling, RTDB auth, missing-pfp hunting, avatar versioning, profile-view capture, and DM contact archiving.
 // @match        *://rekindle.ink/*
 // @run-at       document-end
 // @grant        GM_xmlhttpRequest
@@ -22,6 +22,15 @@
     const AUTH_SYNC_INTERVAL_MS = 5 * 60 * 1000;
     const MISSING_SYNC_INTERVAL_MS = 5 * 60 * 1000;
     const SCRAPE_INTERVAL_MS = 3000;
+    // NEW v2.3: DM contact harvesting
+    const RTDB_MAIN_BASE = 'https://rekindle-dd1fa-default-rtdb.firebaseio.com';
+    const RTDB_SOCIAL_BASE = 'https://rekindle-socials-default-rtdb.firebaseio.com';
+    const DM_NODE_CANDIDATES = ['dms', 'dm', 'dm_threads', 'dmThreads', 'conversations',
+        'chats', 'direct_messages', 'directMessages', 'messages', 'dm_inbox', 'inbox'];
+    const DM_PARTICIPANT_FIELDS = ['participants', 'members', 'users', 'uids', 'recipients'];
+    const DM_SYNC_INTERVAL_MS = 30 * 60 * 1000;
+    const DM_THREAD_FETCH_CAP = 12;
+    const AUTH_UID_RE = /^[A-Za-z0-9_-]{28}$/;
 
     const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 
@@ -30,6 +39,8 @@
     let missingPfpMap = new Map();   // uid -> { id, username }
     let missingSyncOk = false;
     let lastProfileUid = null;       // NEW: last uid passed to openUserProfile
+    let lastTokens = { mainToken: null, socialToken: null }; // NEW v2.3: for DM harvesting
+    let myUid = null;                // NEW v2.3: signed-in user's uid
 
     function getStoredUserMap() {
         try { return new Map(JSON.parse(GM_getValue('rk_sent_user_map', '[]'))); } catch (e) { return new Map(); }
@@ -119,8 +130,13 @@
                         const user = app.auth().currentUser;
                         if (!user) continue;
                         const token = await user.getIdToken();
-                        if (projectId === 'rekindle-dd1fa') out.mainToken = token;
-                        else if (projectId === 'rekindle-socials') out.socialToken = token;
+                        if (projectId === 'rekindle-dd1fa') {
+                            out.mainToken = token;
+                            out.mainUid = user.uid;
+                        } else if (projectId === 'rekindle-socials') {
+                            out.socialToken = token;
+                            out.socialUid = user.uid;
+                        }
                     } catch (e) {}
                 }
             }
@@ -301,6 +317,129 @@
     }
 
     // =========================================================================
+    // NEW v2.3: DM contact archiving.
+    // rekindle.ink added direct messages; the conversations live in one of the
+    // RTDBs under a path we cannot know for sure, so we probe candidate paths
+    // with cheap ?shallow=true reads and remember the one that exists. Only
+    // PARTICIPANT UIDS are ever uploaded — never message content.
+    // =========================================================================
+
+    function extractUidsFromString(s) {
+        const found = new Set();
+        const text = String(s || '');
+        for (const part of text.split(/[_\-:.\s|]+/)) {
+            if (AUTH_UID_RE.test(part)) found.add(part);
+        }
+        if (found.size === 0) {
+            // keys like "<uidA>-<uidB>" split too far; fall back to 28-char runs
+            const runs = text.match(/[A-Za-z0-9]{28}/g);
+            if (runs) for (const run of runs) found.add(run);
+        }
+        return Array.from(found);
+    }
+
+    async function rtdbGet(url) {
+        try {
+            return await getJSON(url);
+        } catch (e) {
+            return null;   // permission denied / node missing / network hiccup
+        }
+    }
+
+    async function probeDmNode(token) {
+        const cached = GM_getValue('rk_dm_node', '');
+        if (cached) {
+            const shallow = await rtdbGet(`${RTDB_SOCIAL_BASE}/${cached}.json?shallow=true&auth=${encodeURIComponent(token)}`);
+            if (shallow && typeof shallow === 'object') {
+                return { node: cached, base: RTDB_SOCIAL_BASE, shallow: shallow };
+            }
+        }
+        for (const base of [RTDB_SOCIAL_BASE, RTDB_MAIN_BASE]) {
+            for (const node of DM_NODE_CANDIDATES) {
+                const shallow = await rtdbGet(`${base}/${node}.json?shallow=true&auth=${encodeURIComponent(token)}`);
+                if (shallow && typeof shallow === 'object' && Object.keys(shallow).length > 0) {
+                    if (base === RTDB_SOCIAL_BASE) GM_setValue('rk_dm_node', node);
+                    return { node: node, base: base, shallow: shallow };
+                }
+            }
+        }
+        return null;
+    }
+
+    async function harvestThreadParticipants(base, prefix, threadKeys, token, out) {
+        let fetched = 0;
+        for (const tk of threadKeys) {
+            if (fetched >= DM_THREAD_FETCH_CAP) break;
+            for (const field of DM_PARTICIPANT_FIELDS) {
+                const v = await rtdbGet(`${base}/${prefix}${encodeURIComponent(tk)}/${field}.json?auth=${encodeURIComponent(token)}`);
+                if (v === null || v === undefined) continue;
+                if (Array.isArray(v)) {
+                    for (const x of v) {
+                        if (x && AUTH_UID_RE.test(String(x))) out.add(String(x));
+                    }
+                } else if (typeof v === 'object') {
+                    for (const k of Object.keys(v)) {
+                        if (AUTH_UID_RE.test(k)) out.add(k);
+                    }
+                } else if (typeof v === 'string') {
+                    for (const uid of extractUidsFromString(v)) out.add(uid);
+                }
+                fetched++;
+                break;
+            }
+        }
+    }
+
+    async function harvestDmContacts() {
+        const el = document.getElementById('rk-dm-count');
+        const token = lastTokens.socialToken || lastTokens.mainToken;
+        if (!token || !myUid) {
+            if (el) el.textContent = 'no auth';
+            return;
+        }
+        const found = await probeDmNode(token);
+        if (!found) {
+            if (el) el.textContent = '0';
+            return;
+        }
+        const out = new Set();
+        const keys = Object.keys(found.shallow);
+        if (keys.indexOf(myUid) !== -1) {
+            // per-user inbox layout: <node>/<myUid>/<threadKey>/...
+            const threads = await rtdbGet(`${found.base}/${found.node}/${myUid}.json?shallow=true&auth=${encodeURIComponent(token)}`);
+            const threadKeys = (threads && typeof threads === 'object') ? Object.keys(threads) : [];
+            for (const tk of threadKeys) {
+                for (const uid of extractUidsFromString(tk)) out.add(uid);
+            }
+            await harvestThreadParticipants(found.base, `${found.node}/${myUid}/`, threadKeys, token, out);
+        } else {
+            // thread-key layout: <node>/<uidA>_<uidB>/...
+            for (const tk of keys) {
+                for (const uid of extractUidsFromString(tk)) out.add(uid);
+            }
+            await harvestThreadParticipants(found.base, `${found.node}/`, keys, token, out);
+        }
+        out.delete(myUid);
+        if (el) el.textContent = String(out.size);
+        if (out.size === 0) return;
+        try {
+            await postJSON(`${SERVER_URL}/dms`, {
+                user_id: myUid,
+                participants: Array.from(out),
+                source: 'userscript-2.3'
+            });
+        } catch (e) { /* server hiccup — retried next cycle */ }
+    }
+
+    function scheduleDmHarvest() {
+        setTimeout(() => {
+            harvestDmContacts().catch(() => {}).finally(() => {
+                setTimeout(scheduleDmHarvest, DM_SYNC_INTERVAL_MS);
+            });
+        }, 20 * 1000);   // give the first auth sync time to land
+    }
+
+    // =========================================================================
 
     function getScrollDirection() {
         const url = window.location.href.toLowerCase();
@@ -401,6 +540,7 @@
                 <p>Unique Sent: <span id="rk-sent-count" style="color:#4CAF50;">${persistentUserMap.size} U / ${persistentAvatarMap.size} A</span></p>
                 <p>Missing pfps: <span id="rk-missing-count" style="color:#FFA500;">?</span></p>
                 <p>RTDB Auth: <span id="rk-auth-status" style="color:#FFA500;">Waiting&hellip;</span></p>
+                <p>DM contacts: <span id="rk-dm-count" style="color:#2196F3;">0</span></p>
                 <button id="rk-btn-scroll" class="rk-btn rk-btn-active">Auto-Scroll: ON</button>
                 <button id="rk-btn-toggle" class="rk-btn rk-btn-active">Auto-Scrape: ON</button>
             </div>
@@ -600,6 +740,8 @@
             if (el) { el.textContent = 'Syncing\u2026'; el.style.color = '#FFA500'; }
             try {
                 const tokens = await collectAuthTokens();
+                lastTokens = tokens;
+                myUid = tokens.mainUid || tokens.socialUid || myUid;
                 const headers = {};
                 if (AUTH_SECRET) headers['X-Auth-Secret'] = AUTH_SECRET;
                 const body = await postJSON(`${SERVER_URL}/auth`, tokens, headers);
@@ -653,6 +795,7 @@
 
         scheduleAuthSync();
         scheduleMissingSync();
+        scheduleDmHarvest();
         scrapeAndSync();
         autoInterval = setInterval(scrapeAndSync, SCRAPE_INTERVAL_MS);
     }
