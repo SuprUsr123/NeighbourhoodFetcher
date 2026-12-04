@@ -7,7 +7,6 @@
  *   avatar_versions      (history: one row per distinct pfp, md5-deduped)
  *   avatar_submissions   (community drawings: pending -> published)
  *   avatar_votes         (one vote per (submission, voter))
- *   dm_contacts          (DM participant UIDs harvested by the userscript)
  *
  * Avatar behavior: the current row only updates when the incoming data
  * DIFFERS; every new/changed pfp also gets a version row with its capture
@@ -18,7 +17,6 @@
 const crypto = require('crypto');
 const { Pool } = require('pg');
 const rtdb = require('./rtdb');
-const { renderGrayPng } = require('./graypng');
 
 const USERS_CHUNK = 500;
 const AVATARS_CHUNK = 100;
@@ -128,15 +126,6 @@ async function initDb() {
       voter        TEXT NOT NULL,
       voted_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
       PRIMARY KEY (submission_id, voter)
-    )`));
-  // NEW: DM social graph — participant UIDs only, never message content
-  await withRetry(() => p.query(`
-    CREATE TABLE IF NOT EXISTS dm_contacts (
-      owner_uid   TEXT NOT NULL,
-      contact_uid TEXT NOT NULL,
-      source      TEXT NOT NULL DEFAULT '',
-      last_seen   TIMESTAMPTZ NOT NULL DEFAULT now(),
-      PRIMARY KEY (owner_uid, contact_uid)
     )`));
 }
 
@@ -338,155 +327,6 @@ async function listAvatarsAsOf(dateStr) {
 }
 
 // ---------------------------------------------------------------------------
-// Full-dump import (user_cards.json + users_public.json -> DB)
-// ---------------------------------------------------------------------------
-
-const DUMP_NAME_FIELDS = ['username', 'name', 'displayName', 'user'];
-const DUMP_PFP_FIELDS = ['pfp', 'avatar', 'photo', 'profilePicture', 'pfpUrl'];
-
-function pickString(obj, fields) {
-  for (const f of fields) {
-    const v = obj[f];
-    if (typeof v === 'string' && v.trim()) return v.trim();
-  }
-  return null;
-}
-
-/** Parse one RTDB dump node into a Map of uid -> { username, avatar }. */
-function parseDumpNode(node) {
-  const entries = new Map();
-  if (!node || typeof node !== 'object') return entries;
-  for (const [uid, value] of Object.entries(node)) {
-    if (!uid || !/^[A-Za-z0-9_-]{20,40}$/.test(uid)) continue;
-    if (typeof value === 'string') {
-      // bare username — the shape the username indexer also accepts
-      if (value.trim()) entries.set(uid, { username: value.trim(), avatar: null });
-      continue;
-    }
-    if (!value || typeof value !== 'object') continue;
-    const username = pickString(value, DUMP_NAME_FIELDS);
-    let avatar = null;
-    const grid = value.customAvatar ?? value.custom_avatar ?? value.avatarGrid;
-    if (Array.isArray(grid)) avatar = renderGrayPng(grid);
-    if (!avatar) {
-      const pfp = pickString(value, DUMP_PFP_FIELDS);
-      if (pfp && (pfp.startsWith('data:image') || /^https?:\/\//i.test(pfp))) {
-        avatar = pfp;
-      }
-    }
-    entries.set(uid, { username, avatar });
-  }
-  return entries;
-}
-
-/**
- * Merge user_cards (wins on names, like the C++ client) with users_public
- * (source of customAvatar), then write users + avatars through the normal
- * insert paths, so default-name filtering, rename carrying and avatar
- * versioning behave exactly like the collector API.
- */
-async function importDumpData(cards, pub) {
-  const cardEntries = parseDumpNode(cards);
-  const pubEntries = parseDumpNode(pub);
-  const uids = new Set([...cardEntries.keys(), ...pubEntries.keys()]);
-
-  const userRows = [];
-  const avatarRows = [];
-  let skippedDefault = 0;
-  let unnamed = 0;
-  for (const uid of uids) {
-    const c = cardEntries.get(uid);
-    const p = pubEntries.get(uid);
-    let name = null;
-    if (c && c.username && !rtdb.looksLikeDefaultName(uid, c.username)) name = c.username;
-    else if (p && p.username && !rtdb.looksLikeDefaultName(uid, p.username)) name = p.username;
-    if (!name) {
-      if ((c && c.username) || (p && p.username)) skippedDefault++;
-      else unnamed++;
-      continue;
-    }
-    userRows.push([uid, name]);
-    const avatar = (p && p.avatar) || (c && c.avatar) || null;
-    if (avatar) avatarRows.push([name, avatar]);
-  }
-
-  const written = userRows.length ? (await insertUsers(userRows)).written : 0;
-  const avatarsStored = avatarRows.length ? await insertAvatars(avatarRows) : 0;
-
-  return {
-    usersSeen: uids.size,
-    usersUpserted: written,
-    skippedDefault,
-    unnamed,
-    avatarsStored,
-    cardsCount: cardEntries.size,
-    pubCount: pubEntries.size,
-  };
-}
-
-/** Fetch both RTDB dumps and import them (users + avatars). */
-async function fullSync() {
-  const dumps = await rtdb.fetchFullDumps();
-  const stats = await importDumpData(dumps.cards, dumps.pub);
-  stats.cardsFetchFailed = Boolean(dumps.errors.cards);
-  stats.pubFetchFailed = Boolean(dumps.errors.pub);
-  return stats;
-}
-
-// ---------------------------------------------------------------------------
-// DM contacts (who talks to whom — UIDs only, never message content)
-// ---------------------------------------------------------------------------
-
-const DM_UID_RE = /^[A-Za-z0-9_-]{20,40}$/;
-
-async function importDmContacts(ownerUid, contactUids, source) {
-  const owner = String(ownerUid || '').trim();
-  if (!DM_UID_RE.test(owner)) throw new Error('invalid owner uid');
-  let clean = [];
-  const seen = new Set();
-  for (const c of contactUids || []) {
-    const uid = String(c || '').trim();
-    if (uid && DM_UID_RE.test(uid) && uid !== owner && !seen.has(uid)) {
-      seen.add(uid);
-      clean.push(uid);
-    }
-  }
-  clean = clean.slice(0, 5000);
-  if (clean.length === 0) return { contacts: 0, upserted: 0 };
-
-  const params = [owner];
-  const tuples = clean.map((uid) => {
-    params.push(uid);
-    return `($1, $${params.length}, $${clean.length + 2})`;
-  }).join(',');
-  params.push(String(source || '').substring(0, 40));
-  const res = await withRetry(() => getPool().query(
-    `INSERT INTO dm_contacts (owner_uid, contact_uid, source)
-     VALUES ${tuples}
-     ON CONFLICT (owner_uid, contact_uid)
-     DO UPDATE SET last_seen = now(), source = EXCLUDED.source`,
-    params));
-  return { contacts: clean.length, upserted: res.rowCount ?? 0 };
-}
-
-/** Server-side search over the full directory (username or UID substring). */
-async function searchUsers(q, limit = 50) {
-  const needle = String(q || '').trim().toLowerCase();
-  if (!needle) return [];
-  const capped = Math.min(200, Math.max(1, parseInt(limit, 10) || 50));
-  const { rows } = await withRetry(() => getPool().query(
-    `SELECT u.user_id AS id, u.username,
-            (a.username IS NOT NULL) AS has_avatar
-     FROM rekindle_users u
-     LEFT JOIN rekindle_avatars a ON a.username = u.username
-     WHERE LOWER(u.username) LIKE $1 OR LOWER(u.user_id) LIKE $1
-     ORDER BY u.username
-     LIMIT $2`,
-    [`%${needle}%`, capped]));
-  return rows;
-}
-
-// ---------------------------------------------------------------------------
 // Background sync (RTDB -> DB)
 // ---------------------------------------------------------------------------
 
@@ -549,7 +389,7 @@ async function createSubmission(userId, image, grid, artist, submitter) {
   const username = user.rows[0].username;
   const res = await withRetry(() => getPool().query(
     `INSERT INTO avatar_submissions (user_id, username, image, grid, artist, submitter)
-     VALUES ($1, $2, $3, $4::jsonb, $5, $6)
+     VALUES ($1, $2, $3::jsonb, $5, $6)
      RETURNING id, username`,
     [userId, username, image, JSON.stringify(grid), artist, submitter]));
   return res.rows[0];
@@ -626,7 +466,6 @@ async function end() {
 
 module.exports = {
   initDb, insertUsers, insertAvatars, deleteUsers, syncUsernames,
-  importDumpData, fullSync, importDmContacts, searchUsers,
   listMissingAvatarUsers, listSubmissions, createSubmission, voteOnSubmission,
   listUsers, listAvatars, listAvatarDates, listAvatarsAsOf, end, getPool,
 };
