@@ -14,12 +14,12 @@
  *   GET  /avatars?asof=DATE    -> pfps as archived by end of that day (NEW)
  *   GET  /avatar-dates         -> capture days + counts, for the dropdown (NEW)
  *   GET  /missing-avatars      -> users without pfps
+ *   GET  /search/users?q=      -> RTDB username prefix search (kindlechat's DM query)
  *   GET/POST /submissions...   -> community drawings + voting
- *   POST /dms                  -> DM contact UIDs harvested by the userscript
- *   POST /auth, /admin/sync    -> scraper tokens / forced RTDB username sync
- *   POST /admin/fullsync       -> import user_cards.json + users_public.json
- *   GET  /admin/fullsync       -> status of the last dump import
- *   GET  /api/search?q=        -> server-side directory search
+ *   POST /import/rtdb          -> parse user_cards.json / users_public.json dumps
+ *                                 (users + customAvatar pfps rendered server-side)
+ *   POST /auth, /admin/sync    -> scraper tokens / forced RTDB sync (now also
+ *                                 imports customAvatar pfps from user_cards)
  *   GET  /export/*.csv         -> old-format backups (current pfps)
  *   GET  /health               -> 200 OK
  */
@@ -148,15 +148,42 @@ app.post('/auth', rawBody, (req, res) => {
     }
     const updated = rtdb.submitTokens(data);
     console.log(`[auth] tokens from scraper: ${updated.join(', ') || 'nothing recognized'}`);
-    maybeTokenFullSync(updated);
     res.json({ status: 'ok', updated, tokens: rtdb.tokenStatus() });
 });
 
-// --- Background + on-demand username sync ---
+// --- Background + on-demand sync (usernames + customAvatar pfps) ---
 
 const SYNC_HOURS_RAW = parseFloat(process.env.RTDB_SYNC_HOURS);
 const SYNC_HOURS = Number.isFinite(SYNC_HOURS_RAW) ? SYNC_HOURS_RAW : 6;
 let syncInFlight = false;
+
+/** Parse the snapshot's raw nodes and import users + hand-drawn pfps. */
+async function syncRtdbAvatars(trigger) {
+    const snap = await rtdb.getSnapshot(false); // reuses the username sync's fetch
+    if (!snap) return null;
+
+    const users = [];
+    const avatars = [];
+    let grids = 0;
+    // users_public first so user_cards wins on conflicts (same as usernames)
+    for (const node of [snap.pub, snap.cards]) {
+        if (!node || typeof node !== 'object') continue;
+        const parsed = rtdb.parseNodeDump(node);
+        users.push(...parsed.users);
+        avatars.push(...parsed.avatars);
+        grids += parsed.avatarGrids;
+    }
+    if (users.length === 0 && avatars.length === 0) {
+        return { users: 0, avatars: 0, grids: 0 };
+    }
+
+    const ures = users.length ? await db.insertUsers(users)
+                              : { written: 0, skippedDefault: 0 };
+    const added = avatars.length ? await db.insertAvatars(avatars) : 0;
+    console.log(`[sync:${trigger}] rtdb pfps: ${grids} grid(s) parsed, ` +
+        `${added} stored, ${ures.written} user(s) upserted`);
+    return { users: ures.written, avatars: added, grids };
+}
 
 async function runUserSync(trigger) {
     if (syncInFlight) return { skipped: 'already running' };
@@ -166,7 +193,13 @@ async function runUserSync(trigger) {
         const stats = await db.syncUsernames();
         console.log(`[sync:${trigger}] ${stats.users} user(s) checked — ` +
             `${stats.updated} username(s) updated, ${stats.stillDefault} still default-named`);
-        return stats;
+        let avatars = null;
+        try {
+            avatars = await syncRtdbAvatars(trigger);
+        } catch (err) {
+            console.error(`[sync:${trigger}] rtdb avatar import failed:`, err.message);
+        }
+        return { ...stats, avatars };
     } catch (err) {
         console.error(`[sync:${trigger}] failed:`, err.message);
         return { error: err.message };
@@ -183,101 +216,75 @@ app.post('/admin/sync', async (req, res) => {
     res.json({ status: 'ok', trigger: 'manual', ...(await runUserSync('manual')) });
 });
 
-// --- Full-dump import (user_cards.json + users_public.json -> users + avatars) ---
+// --- RTDB JSON parsing + search (kindlechat DM surfaces, server-side) ---
 
-let fullSyncInFlight = false;
-let lastFullSyncStats = null;
-const TOKEN_FULLSYNC_GAP_MS = 30 * 60 * 1000;
-let lastTokenFullSync = 0;
-
-function maybeTokenFullSync(updated) {
-    if (!updated.length || !rtdb.isAvailable()) return;
-    if (Date.now() - lastTokenFullSync < TOKEN_FULLSYNC_GAP_MS) return;
-    lastTokenFullSync = Date.now();
-    // fresh tokens live ~1h — import the dumps while they are hot
-    setTimeout(() => runFullSync('fresh-tokens'), 90 * 1000);
+// Firebase UIDs are ~28 chars of [A-Za-z0-9_-]; used to recognize a bare
+// user_cards.json / users_public.json object (no wrapper keys).
+function looksLikeNodeDump(obj) {
+    const keys = Object.keys(obj || {});
+    if (keys.length === 0) return false;
+    const uidish = keys.filter((k) => /^[A-Za-z0-9_-]{20,}$/.test(k)).length;
+    return uidish >= Math.max(1, Math.ceil(keys.length / 2));
 }
 
-async function runFullSync(trigger) {
-    if (fullSyncInFlight) return { skipped: 'already running' };
-    if (!rtdb.isAvailable()) return { skipped: 'RTDB auth not available yet' };
-    fullSyncInFlight = true;
-    try {
-        const stats = await db.fullSync();
-        lastFullSyncStats = Object.assign({ trigger, at: new Date().toISOString() }, stats);
-        console.log(`[fullsync:${trigger}] ${stats.usersSeen} profile(s) seen ` +
-            `(${stats.cardsCount} from user_cards, ${stats.pubCount} from users_public) — ` +
-            `${stats.usersUpserted} user row(s) upserted, ${stats.avatarsStored} avatar(s) stored, ` +
-            `${stats.skippedDefault} skipped (default names)` +
-            (stats.cardsFetchFailed ? ' [user_cards fetch FAILED]' : '') +
-            (stats.pubFetchFailed ? ' [users_public fetch FAILED]' : ''));
-        return stats;
-    } catch (err) {
-        console.error(`[fullsync:${trigger}] failed:`, err.message);
-        return { error: err.message };
-    } finally {
-        fullSyncInFlight = false;
-    }
-}
-
-app.post('/admin/fullsync', (req, res) => {
-    const secret = process.env.AUTH_SECRET;
-    if (secret && req.get('X-Auth-Secret') !== secret) {
-        return res.status(401).json({ error: 'Bad or missing X-Auth-Secret' });
-    }
-    // import runs in the background — two full-node fetches plus thousands of
-    // upserts can outlive a proxy timeout
-    runFullSync('manual');
-    res.json({ status: 'ok', started: true, running: fullSyncInFlight,
-               last: lastFullSyncStats,
-               note: 'import runs in the background, check server logs' });
-});
-
-app.get('/admin/fullsync', (req, res) => {
-    const secret = process.env.AUTH_SECRET;
-    if (secret && req.get('X-Auth-Secret') !== secret) {
-        return res.status(401).json({ error: 'Bad or missing X-Auth-Secret' });
-    }
-    res.json({ status: 'ok', running: fullSyncInFlight, last: lastFullSyncStats });
-});
-
-// --- DM contacts harvested by the userscript (participant UIDs only) ---
-
-app.post('/dms', rawBody, async (req, res) => {
+app.post('/import/rtdb', rawBody, async (req, res) => {
     const data = getJsonBody(req, res);
     if (data === null) return;
     if (!data || typeof data !== 'object' || Array.isArray(data)) {
-        return res.status(400).json({ error: 'Expected a DM contact object' });
+        return res.status(400).json({ error: 'Expected a JSON object (user_cards.json / users_public.json dump)' });
     }
-    const owner = String(data.user_id || '').trim();
-    const participants = Array.isArray(data.participants) ? data.participants
-        : Array.isArray(data.contacts) ? data.contacts : [];
-    if (!owner) return res.status(400).json({ error: 'user_id is required' });
+
+    const nodes = [];
+    if (data.user_cards && typeof data.user_cards === 'object') nodes.push(data.user_cards);
+    if (data.users_public && typeof data.users_public === 'object') nodes.push(data.users_public);
+    if (nodes.length === 0) {
+        if (!looksLikeNodeDump(data)) {
+            return res.status(400).json({ error: 'No user_cards/users_public data found — ' +
+                'send the raw node object or { user_cards: ..., users_public: ... }' });
+        }
+        nodes.push(data); // bare dump — same extractor works for either node
+    }
+
     try {
-        const r = await db.importDmContacts(owner, participants,
-            String(data.source || 'userscript').substring(0, 40));
-        if (r.contacts > 0) {
-            console.log(`[dms] ${owner.substring(0, 6)}... shared ${r.contacts} contact uid(s) ` +
-                `(${r.upserted} upserted)`);
+        const users = [];
+        const avatars = [];
+        let grids = 0;
+        for (const node of nodes) {
+            const parsed = rtdb.parseNodeDump(node);
+            users.push(...parsed.users);
+            avatars.push(...parsed.avatars);
+            grids += parsed.avatarGrids;
         }
-        res.json({ status: 'ok', contacts: r.contacts, upserted: r.upserted });
+        const ures = users.length ? await db.insertUsers(users)
+                                  : { written: 0, skippedDefault: 0 };
+        const added = avatars.length ? await db.insertAvatars(avatars) : 0;
+        console.log(`[import] ${nodes.length} node(s): ${users.length} user row(s), ` +
+            `${grids} grid(s) -> ${added} pfp(s) stored`);
+        res.json({
+            status: 'ok',
+            users_added: ures.written,
+            avatars_added: added,
+            skipped_default: ures.skippedDefault || 0,
+            grids_parsed: grids,
+        });
     } catch (err) {
-        if (/invalid owner uid/.test(err.message)) {
-            return res.status(400).json({ error: err.message });
-        }
-        console.error('Failed to store DM contacts:', err.message);
+        console.error('Failed to import RTDB dump:', err.message);
         res.status(500).json({ error: 'Database error' });
     }
 });
 
-// --- Server-side directory search ---
-
-app.get('/api/search', async (req, res) => {
+app.get('/search/users', async (req, res) => {
     try {
-        res.json(await db.searchUsers(String(req.query.q || ''), req.query.limit));
+        const q = String(req.query.q || '').trim();
+        if (!q) return res.status(400).json({ error: 'q is required' });
+        if (!rtdb.isAvailable()) {
+            return res.status(503).json({ error: 'RTDB auth not available yet' });
+        }
+        const results = await rtdb.searchUsers(q, req.query.limit);
+        res.json({ status: 'ok', results });
     } catch (err) {
-        console.error('Search failed:', err.message);
-        res.status(500).json({ error: 'Database error' });
+        console.error('User search failed:', err.message);
+        res.status(502).json({ error: 'RTDB search failed' });
     }
 });
 
@@ -416,11 +423,9 @@ db.initDb()
     process.on('SIGTERM', () => server.close(() => process.exit(0)));
 
     if (SYNC_HOURS > 0) {
-        setTimeout(() => { runUserSync('startup'); runFullSync('startup'); }, 2 * 60 * 1000);
-        setInterval(() => { runUserSync('interval'); runFullSync('interval'); },
-            SYNC_HOURS * 3600 * 1000);
-        console.log(`   🔄 Auto sync: usernames + full dumps every ${SYNC_HOURS}h` +
-            ` (POST /admin/sync, POST /admin/fullsync to force)`);
+        setTimeout(() => runUserSync('startup'), 2 * 60 * 1000);
+        setInterval(() => runUserSync('interval'), SYNC_HOURS * 3600 * 1000);
+        console.log(`   🔄 Auto sync (usernames + customAvatar pfps): every ${SYNC_HOURS}h (POST /admin/sync to force)`);
     }
 })
 .catch((err) => {
