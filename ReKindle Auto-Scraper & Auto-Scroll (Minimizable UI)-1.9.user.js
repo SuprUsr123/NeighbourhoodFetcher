@@ -2,7 +2,7 @@
 // @name         ReKindle Auto-Scraper & Auto-Scroll (Minimizable UI)
 // @namespace    http://tampermonkey.net/
 // @version      2.3
-// @description  Minimizable, draggable UI, persistent stats, targeted scrolling, RTDB auth, missing-pfp hunting, avatar versioning, profile-view capture, and DM contact archiving.
+// @description  Minimizable, draggable UI, persistent stats, targeted scrolling, RTDB auth, missing-pfp hunting, avatar versioning, profile-view capture, and kindlechat DM/search/message capture.
 // @match        *://rekindle.ink/*
 // @run-at       document-end
 // @grant        GM_xmlhttpRequest
@@ -22,15 +22,6 @@
     const AUTH_SYNC_INTERVAL_MS = 5 * 60 * 1000;
     const MISSING_SYNC_INTERVAL_MS = 5 * 60 * 1000;
     const SCRAPE_INTERVAL_MS = 3000;
-    // NEW v2.3: DM contact harvesting
-    const RTDB_MAIN_BASE = 'https://rekindle-dd1fa-default-rtdb.firebaseio.com';
-    const RTDB_SOCIAL_BASE = 'https://rekindle-socials-default-rtdb.firebaseio.com';
-    const DM_NODE_CANDIDATES = ['dms', 'dm', 'dm_threads', 'dmThreads', 'conversations',
-        'chats', 'direct_messages', 'directMessages', 'messages', 'dm_inbox', 'inbox'];
-    const DM_PARTICIPANT_FIELDS = ['participants', 'members', 'users', 'uids', 'recipients'];
-    const DM_SYNC_INTERVAL_MS = 30 * 60 * 1000;
-    const DM_THREAD_FETCH_CAP = 12;
-    const AUTH_UID_RE = /^[A-Za-z0-9_-]{28}$/;
 
     const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 
@@ -39,8 +30,6 @@
     let missingPfpMap = new Map();   // uid -> { id, username }
     let missingSyncOk = false;
     let lastProfileUid = null;       // NEW: last uid passed to openUserProfile
-    let lastTokens = { mainToken: null, socialToken: null }; // NEW v2.3: for DM harvesting
-    let myUid = null;                // NEW v2.3: signed-in user's uid
 
     function getStoredUserMap() {
         try { return new Map(JSON.parse(GM_getValue('rk_sent_user_map', '[]'))); } catch (e) { return new Map(); }
@@ -130,13 +119,8 @@
                         const user = app.auth().currentUser;
                         if (!user) continue;
                         const token = await user.getIdToken();
-                        if (projectId === 'rekindle-dd1fa') {
-                            out.mainToken = token;
-                            out.mainUid = user.uid;
-                        } else if (projectId === 'rekindle-socials') {
-                            out.socialToken = token;
-                            out.socialUid = user.uid;
-                        }
+                        if (projectId === 'rekindle-dd1fa') out.mainToken = token;
+                        else if (projectId === 'rekindle-socials') out.socialToken = token;
                     } catch (e) {}
                 }
             }
@@ -238,6 +222,11 @@
                 }
             }
         } catch (e) {}
+        try {
+            // NEW: kindlechat's own cache — username -> { uid, avatarSeed }
+            const c = pageWindow.usernameToProfile;
+            if (c && name && c[name] && c[name].uid) return c[name].uid;
+        } catch (e) {}
         return null;
     }
 
@@ -260,6 +249,11 @@
     function resolveProfileUid(displayedName) {
         const byName = reverseUidLookup(displayedName);   // strongest: unique usernames
         if (byName) return byName;
+        // NEW: reverse of the missing-pfp map — searching for a missing user
+        // in the DM picker or chatting with them reveals their uid by name
+        for (const [uid, m] of missingPfpMap) {
+            if (m && m.username === displayedName) return uid;
+        }
         const candidates = [lastProfileUid, currentUrlUid()];
         for (const uid of candidates) {
             if (uid && uidNameMatches(uid, displayedName)) return uid;
@@ -300,6 +294,71 @@
                              'view-profile', avatarsMap, usersMap);
     }
 
+    // =========================================================================
+    // NEW v2.3: kindlechat capture surfaces (DMs + user search + messages).
+    // DM user-search rows, DM sidebar rows and chat message bubbles render a
+    // 32x32 avatar canvas per user, but most carry NO openUserProfile onclick
+    // (DM ones use closures), so the generic scan could not name them. We
+    // resolve the owner by the name shown next to the canvas via the card
+    // caches + the missing-pfp map, then capture like any other canvas.
+    // =========================================================================
+
+    function captureChatSurface(el, rawName, avatarsMap, usersMap) {
+        try {
+            if (!el || el.dataset.rkProcessed === 'true') return;
+            const name = cleanUsername(String(rawName || ''));
+            if (!name || /^deleted user$/i.test(name)) return;
+
+            let dataUrl = null;
+            if (el.tagName === 'IMG') {
+                // DM sidebar renders cached avatars as <img data:...> — free capture
+                if (el.src && el.src.startsWith('data:image/png')) dataUrl = el.src;
+            } else {
+                dataUrl = el.toDataURL('image/png');
+                if (dataUrl && !dataUrl.startsWith('data:image/png')) dataUrl = null;
+            }
+            if (!dataUrl) return;
+
+            avatarsMap.set(name, dataUrl);
+            el.dataset.rkProcessed = 'true';
+
+            const uid = resolveProfileUid(name);
+            if (uid) addUserToMap(usersMap, uid, name);
+        } catch (e) {}
+    }
+
+    function captureChatSurfaces(avatarsMap, usersMap) {
+        // 1. DM "new message" picker: 8 live results per query
+        document.querySelectorAll('.dm-user-search-row').forEach(function (row) {
+            const canvas = row.querySelector('canvas');
+            if (!canvas) return;
+            const handleEl = row.querySelector('.dm-user-search-handle');
+            const nameEl = row.querySelector('.dm-user-search-name');
+            const raw = ((handleEl && handleEl.textContent) ||
+                         (nameEl && nameEl.textContent) || '').replace(/^@/, '');
+            captureChatSurface(canvas, raw, avatarsMap, usersMap);
+        });
+
+        // 2. DM sidebar: conversation rows (canvas on first draw, img after)
+        document.querySelectorAll('.dm-row').forEach(function (row) {
+            const av = row.querySelector('canvas.dm-row-avatar, img.dm-row-avatar');
+            if (!av) return;
+            const nameEl = row.querySelector('.dm-row-name span') ||
+                           row.querySelector('.dm-row-name');
+            captureChatSurface(av, nameEl ? nameEl.textContent : '', avatarsMap, usersMap);
+        });
+
+        // 3. Chat + DM message bubbles. Canvases WITH an openUserProfile onclick
+        //    are left to the generic scan (it already extracts the uid);
+        //    DM-thread ones use closures, so the adjacent author name decides.
+        document.querySelectorAll('.msg').forEach(function (msg) {
+            const canvas = msg.querySelector('canvas.msg-avatar');
+            if (!canvas || canvas.getAttribute('onclick')) return;
+            const nameEl = msg.querySelector('.author-name-field');
+            captureChatSurface(canvas, nameEl ? nameEl.textContent : '', avatarsMap, usersMap);
+        });
+    }
+
     // NEW: best-effort hook so we know whose profile just opened
     // (needs page-context write access; silently no-ops in strict sandboxes)
     function tryPatchOpenUserProfile() {
@@ -314,129 +373,6 @@
                 pageWindow.openUserProfile = patched;
             }
         } catch (e) {}
-    }
-
-    // =========================================================================
-    // NEW v2.3: DM contact archiving.
-    // rekindle.ink added direct messages; the conversations live in one of the
-    // RTDBs under a path we cannot know for sure, so we probe candidate paths
-    // with cheap ?shallow=true reads and remember the one that exists. Only
-    // PARTICIPANT UIDS are ever uploaded — never message content.
-    // =========================================================================
-
-    function extractUidsFromString(s) {
-        const found = new Set();
-        const text = String(s || '');
-        for (const part of text.split(/[_\-:.\s|]+/)) {
-            if (AUTH_UID_RE.test(part)) found.add(part);
-        }
-        if (found.size === 0) {
-            // keys like "<uidA>-<uidB>" split too far; fall back to 28-char runs
-            const runs = text.match(/[A-Za-z0-9]{28}/g);
-            if (runs) for (const run of runs) found.add(run);
-        }
-        return Array.from(found);
-    }
-
-    async function rtdbGet(url) {
-        try {
-            return await getJSON(url);
-        } catch (e) {
-            return null;   // permission denied / node missing / network hiccup
-        }
-    }
-
-    async function probeDmNode(token) {
-        const cached = GM_getValue('rk_dm_node', '');
-        if (cached) {
-            const shallow = await rtdbGet(`${RTDB_SOCIAL_BASE}/${cached}.json?shallow=true&auth=${encodeURIComponent(token)}`);
-            if (shallow && typeof shallow === 'object') {
-                return { node: cached, base: RTDB_SOCIAL_BASE, shallow: shallow };
-            }
-        }
-        for (const base of [RTDB_SOCIAL_BASE, RTDB_MAIN_BASE]) {
-            for (const node of DM_NODE_CANDIDATES) {
-                const shallow = await rtdbGet(`${base}/${node}.json?shallow=true&auth=${encodeURIComponent(token)}`);
-                if (shallow && typeof shallow === 'object' && Object.keys(shallow).length > 0) {
-                    if (base === RTDB_SOCIAL_BASE) GM_setValue('rk_dm_node', node);
-                    return { node: node, base: base, shallow: shallow };
-                }
-            }
-        }
-        return null;
-    }
-
-    async function harvestThreadParticipants(base, prefix, threadKeys, token, out) {
-        let fetched = 0;
-        for (const tk of threadKeys) {
-            if (fetched >= DM_THREAD_FETCH_CAP) break;
-            for (const field of DM_PARTICIPANT_FIELDS) {
-                const v = await rtdbGet(`${base}/${prefix}${encodeURIComponent(tk)}/${field}.json?auth=${encodeURIComponent(token)}`);
-                if (v === null || v === undefined) continue;
-                if (Array.isArray(v)) {
-                    for (const x of v) {
-                        if (x && AUTH_UID_RE.test(String(x))) out.add(String(x));
-                    }
-                } else if (typeof v === 'object') {
-                    for (const k of Object.keys(v)) {
-                        if (AUTH_UID_RE.test(k)) out.add(k);
-                    }
-                } else if (typeof v === 'string') {
-                    for (const uid of extractUidsFromString(v)) out.add(uid);
-                }
-                fetched++;
-                break;
-            }
-        }
-    }
-
-    async function harvestDmContacts() {
-        const el = document.getElementById('rk-dm-count');
-        const token = lastTokens.socialToken || lastTokens.mainToken;
-        if (!token || !myUid) {
-            if (el) el.textContent = 'no auth';
-            return;
-        }
-        const found = await probeDmNode(token);
-        if (!found) {
-            if (el) el.textContent = '0';
-            return;
-        }
-        const out = new Set();
-        const keys = Object.keys(found.shallow);
-        if (keys.indexOf(myUid) !== -1) {
-            // per-user inbox layout: <node>/<myUid>/<threadKey>/...
-            const threads = await rtdbGet(`${found.base}/${found.node}/${myUid}.json?shallow=true&auth=${encodeURIComponent(token)}`);
-            const threadKeys = (threads && typeof threads === 'object') ? Object.keys(threads) : [];
-            for (const tk of threadKeys) {
-                for (const uid of extractUidsFromString(tk)) out.add(uid);
-            }
-            await harvestThreadParticipants(found.base, `${found.node}/${myUid}/`, threadKeys, token, out);
-        } else {
-            // thread-key layout: <node>/<uidA>_<uidB>/...
-            for (const tk of keys) {
-                for (const uid of extractUidsFromString(tk)) out.add(uid);
-            }
-            await harvestThreadParticipants(found.base, `${found.node}/`, keys, token, out);
-        }
-        out.delete(myUid);
-        if (el) el.textContent = String(out.size);
-        if (out.size === 0) return;
-        try {
-            await postJSON(`${SERVER_URL}/dms`, {
-                user_id: myUid,
-                participants: Array.from(out),
-                source: 'userscript-2.3'
-            });
-        } catch (e) { /* server hiccup — retried next cycle */ }
-    }
-
-    function scheduleDmHarvest() {
-        setTimeout(() => {
-            harvestDmContacts().catch(() => {}).finally(() => {
-                setTimeout(scheduleDmHarvest, DM_SYNC_INTERVAL_MS);
-            });
-        }, 20 * 1000);   // give the first auth sync time to land
     }
 
     // =========================================================================
@@ -540,7 +476,6 @@
                 <p>Unique Sent: <span id="rk-sent-count" style="color:#4CAF50;">${persistentUserMap.size} U / ${persistentAvatarMap.size} A</span></p>
                 <p>Missing pfps: <span id="rk-missing-count" style="color:#FFA500;">?</span></p>
                 <p>RTDB Auth: <span id="rk-auth-status" style="color:#FFA500;">Waiting&hellip;</span></p>
-                <p>DM contacts: <span id="rk-dm-count" style="color:#2196F3;">0</span></p>
                 <button id="rk-btn-scroll" class="rk-btn rk-btn-active">Auto-Scroll: ON</button>
                 <button id="rk-btn-toggle" class="rk-btn rk-btn-active">Auto-Scrape: ON</button>
             </div>
@@ -638,8 +573,11 @@
                 addUserToMap(usersMap, uid, nameNode.textContent);
             });
 
-            // NEW: profile popups / profile tab — the big gap this version fixes
+            // NEW: profile popups / profile tab — the big gap v2.2 fixes
             captureProfileViews(avatarsMap, usersMap);
+
+            // NEW v2.3: kindlechat DM search / DM sidebar / message bubbles
+            captureChatSurfaces(avatarsMap, usersMap);
 
             document.querySelectorAll('.post-card, .user-card, .msg-row, .msg, .gallery-item, body, tr, div').forEach(container => {
                 const canvas = container.querySelector('canvas.avatar-canvas, canvas.msg-avatar, canvas');
@@ -740,8 +678,6 @@
             if (el) { el.textContent = 'Syncing\u2026'; el.style.color = '#FFA500'; }
             try {
                 const tokens = await collectAuthTokens();
-                lastTokens = tokens;
-                myUid = tokens.mainUid || tokens.socialUid || myUid;
                 const headers = {};
                 if (AUTH_SECRET) headers['X-Auth-Secret'] = AUTH_SECRET;
                 const body = await postJSON(`${SERVER_URL}/auth`, tokens, headers);
@@ -795,7 +731,6 @@
 
         scheduleAuthSync();
         scheduleMissingSync();
-        scheduleDmHarvest();
         scrapeAndSync();
         autoInterval = setInterval(scrapeAndSync, SCRAPE_INTERVAL_MS);
     }
