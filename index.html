@@ -454,10 +454,12 @@
                             data-i18n="app.btn.download_csv">Download CSV</button>
                 </div>
                 <div id="drop-area">
-                    Drop <code>rekindle_avatars_backup.csv</code> here (desktop) or
+                    Drop <code>rekindle_avatars_backup.csv</code>,
+                    <code>user_cards.json</code> or <code>users_public.json</code>
+                    here (desktop) or
                     <button class="sys-btn" style="padding:4px 10px;margin-left:6px;"
                             onclick="document.getElementById('gal-file').click()">Browse...</button>
-                    <input type="file" id="gal-file" accept=".csv" style="display:none">
+                    <input type="file" id="gal-file" accept=".csv,.json" style="display:none">
                 </div>
             </div>
             <div class="scroll-area">
@@ -482,9 +484,7 @@
                             Install it once and browse rekindle.ink as usual - it quietly
                             uploads profile pictures (including the missing ones listed
                             below) to this archive. Requires Tampermonkey on a desktop
-                            browser; the Kindle browser cannot run userscripts. Version
-                            2.3 also archives your DM contact list - UIDs only, never
-                            message content.
+                            browser; the Kindle browser cannot run userscripts.
                         </div>
                         <a class="sys-btn" target="_blank" rel="noopener noreferrer"
                            data-i18n="app.btn.helper"
@@ -685,7 +685,7 @@
                 : 'No users in the database yet.';
             gallery.appendChild(empty);
             dirStats.textContent = allUsers.length
-                ? '0 of ' + allUsers.length + ' users match "' + query.trim() + '".'
+                ? '0 of ' + allUsers.length + ' users match "' + query.trim() + '.".'
                 : 'No users in the database yet.';
             dirMoreBtn.hidden = true;
             return;
@@ -802,6 +802,12 @@
     }
 
     function handleFile(file) {
+        // NEW: RTDB dumps (user_cards.json / users_public.json) go to the
+        // server parser, which imports users AND their customAvatar pfps.
+        if (/\.json$/i.test(file.name || '')) {
+            handleJsonImport(file);
+            return;
+        }
         var reader = new FileReader();
         reader.onload = function (e) {
             var data = parseCSV(e.target.result);
@@ -810,6 +816,35 @@
                 list.push({ username: data[i].username, base64: data[i].base64 });
             }
             renderGalleryList(list, '');
+        };
+        reader.readAsText(file);
+    }
+
+    function handleJsonImport(file) {
+        var reader = new FileReader();
+        reader.onload = function (e) {
+            galStats.textContent = 'Importing ' + file.name + '...';
+            fetch('/import/rtdb', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: e.target.result
+            }).then(function (r) {
+                return r.json().then(function (d) { return { ok: r.ok, d: d }; });
+            }).then(function (res) {
+                if (!res.ok || (res.d && res.d.error)) {
+                    galStats.textContent = 'Import failed: ' +
+                        ((res.d && res.d.error) || 'HTTP error');
+                    return;
+                }
+                galStats.textContent = 'Imported ' + res.d.users_added +
+                    ' user(s) and ' + res.d.avatars_added + ' pfp(s) from ' +
+                    res.d.grids_parsed + ' grid(s).';
+                loadDirectory();
+                loadGalleryView();
+                loadAvatarDates();
+            }).catch(function (err) {
+                galStats.textContent = 'Import failed: ' + err.message;
+            });
         };
         reader.readAsText(file);
     }
